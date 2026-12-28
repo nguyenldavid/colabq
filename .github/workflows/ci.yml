@@ -1,0 +1,75 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: Also test on macOS
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv venv && uv pip install --group dev
+      - run: .venv/bin/ruff check .
+      - run: .venv/bin/python -m build --installer uv
+      - run: .venv/bin/twine check --strict dist/*
+      - name: Install the wheel on its own
+        run: uv tool install dist/*.whl && colabq --version && colabq status
+
+  local:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.macos && '["ubuntu-26.04", "macos-latest"]' || '["ubuntu-26.04"]') }}
+        python: ["3.12", "3.14"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      COVERAGE_FILE: ${{ github.workspace }}/.coverage
+      COVERAGE_RCFILE: ${{ github.workspace }}/pyproject.toml
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv venv --python ${{ matrix.python }} && uv pip install -e '.[server]' --group dev
+      - name: Unit tests, and the queue with a stand-in for Colab
+        run: |
+          part() { COVERAGE_FILE="$PWD/.coverage.$1" .venv/bin/pytest --cov --cov-report= "${@:2}"; }
+          part unit tests/unit & a=$!
+          part queue tests/test_queue.py -k "Scenarios or ZLeftovers" & b=$!
+          part faults tests/test_queue.py -k "Faults or ZLeftovers" & c=$!
+          wait $a; wait $b; wait $c
+      - run: .venv/bin/coverage combine -q && .venv/bin/coverage report && .venv/bin/coverage xml
+      - uses: codecov/codecov-action@v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage.xml
+          flags: ${{ runner.os }}-${{ matrix.python }}
+          disable_search: true
+
+  slurm:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+      - run: shellcheck -S warning -x slurm/install.sh slurm/lxd/*.sh scripts/*.sh examples/*.sh
+      - run: shellcheck -S warning -s sh -e SC3067 slurm/login.sh
+      - run: ./slurm/install.sh
+      - run: sudo systemctl stop colab-watcher
+      - name: Queue on real Slurm, with a stand-in for Colab
+        run: COLABQ_BACKEND=slurm /opt/colabq/bin/python tests/test_queue.py
+      - if: failure()
+        run: sudo tail -n 50 /var/log/slurm/*.log

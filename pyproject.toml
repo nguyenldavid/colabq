@@ -1,0 +1,80 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "colabq"
+dynamic = ["version"]
+description = "A job queue for Google Colab GPUs. Submit a script; it runs when Colab has a GPU free."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "The colabq authors" }]
+requires-python = ">=3.12"
+keywords = ["colab", "gpu", "slurm", "queue", "batch", "machine-learning"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Science/Research",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering",
+  "Topic :: System :: Distributed Computing",
+]
+dependencies = ["google-colab-cli>=0.8.1,<0.9"]
+
+[project.optional-dependencies]
+server = ["keyrings.alt>=5,<6"]
+
+[dependency-groups]
+dev = ["ruff", "pytest>=9", "pytest-cov>=7", "build", "twine"]
+
+[project.scripts]
+colabq = "colabq.cli:main"
+
+[project.urls]
+Repository = "https://github.com/nguyenldavid/colabq"
+Issues = "https://github.com/nguyenldavid/colabq/issues"
+Changelog = "https://github.com/nguyenldavid/colabq/blob/main/CHANGELOG.md"
+
+[tool.hatch.version]
+path = "src/colabq/__init__.py"
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/slurm", "/docs", "/examples", "/README.md", "/CHANGELOG.md", "/LICENSE"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = [
+  "B", "C4", "D", "E", "F", "FLY", "FURB", "I", "PERF", "PIE", "PTH", "RET", "RUF", "SIM", "UP",
+  "S602", "S604", "S605",
+]
+ignore = ["PTH123", "RUF005", "SIM115"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D", "PTH", "RUF", "SIM", "E402", "E501", "E702", "E731", "B023"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+branch = true
+parallel = true
+sigterm = true
+patch = ["subprocess", "execv"]
+include = ["*/src/colabq/*", "*/site-packages/colabq/*", "*/vm_runner.py"]
+
+[tool.coverage.paths]
+source = ["src/colabq", "*/site-packages/colabq", "*/_colabq", "*/box"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_also = ["if __name__ == .__main__.:"]
