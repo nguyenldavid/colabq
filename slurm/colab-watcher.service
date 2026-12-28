@@ -1,0 +1,15 @@
+[Unit]
+Description=Get Colab machines for held Slurm jobs
+After=network-online.target slurmctld.service
+Wants=network-online.target
+
+[Service]
+User=@USER@
+Environment=COLABQ_BACKEND=slurm COLABQ_STATE=/var/lib/colabq PYTHONUNBUFFERED=1
+ExecStart=/opt/colabq/bin/python -m colabq.watcher
+Restart=always
+RestartSec=10
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

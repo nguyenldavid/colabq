@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Stand-in for srun on a Colab machine: runs one task, right here."""
+import os
+import sys
+
+FLAGS = {"-l", "-K", "-O", "-Q", "-s", "-u", "-v", "-E"}
+LONG_FLAGS = {
+    "--label", "--unbuffered", "--exclusive", "--overlap", "--quiet", "--verbose",
+    "--pty", "--exact", "--overcommit", "--oversubscribe", "--preserve-env",
+    "--kill-on-bad-exit",
+}
+args = sys.argv[1:]
+while args and args[0].startswith("-") and args[0] != "-":
+    opt = args.pop(0)
+    if opt == "--":
+        break
+    if opt.startswith("--"):
+        name, eq, value = opt.partition("=")
+        if not eq and name not in LONG_FLAGS and args:
+            value = args.pop(0)
+    else:
+        name, value = opt[:2], opt[2:]
+        if name not in FLAGS and not value and args:
+            value = args.pop(0)
+    if name in ("-n", "--ntasks", "-N", "--nodes") and value not in ("", "1"):
+        sys.exit(f"srun: only one task on one machine is supported here ({opt})")
+if not args:
+    sys.exit("srun: no command given")
+try:
+    os.execvp(args[0], args)
+except OSError as e:
+    sys.exit(f"srun: {args[0]}: {e.strerror}")
