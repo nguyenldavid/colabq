@@ -16,6 +16,8 @@ the machine.
 Google's Colab CLI gives up after a few tries when no GPU is available.
 colabq keeps your jobs in a queue and tries again every few minutes.
 
+![A job is submitted, waits for a T4, trains on MNIST with a live progress bar and brings its result back](https://raw.githubusercontent.com/nguyenldavid/colabq/main/demos/quickstart.gif)
+
 ```console
 $ colabq submit train.sh
 Colab job: A100 or L4, up to 240 min
@@ -26,8 +28,8 @@ Submitted job 12
 
 $ colabq status
 Balance: 180.0 compute units
-ID  NAME   STATE    TIME  LIMIT    NOTE
-12  train  PENDING  -     4:00:00  A100/L4 full at 14:05
+ID  NAME   STATE    TIME  LIMIT    PROGRESS  NOTE
+12  train  PENDING  -     4:00:00  -         A100/L4 full at 14:05
 ```
 
 Runs on macOS and Linux. It needs no server, root access or cluster. If you
@@ -87,14 +89,64 @@ Files the job creates or changes are copied back.
 |---|---|
 | `colabq submit job.sh` | Queue a script. Takes common `sbatch` options |
 | `colabq submit --test-only job.sh` | Check a job: its cost and which files would be copied. Queues nothing |
-| `colabq status` | Waiting and running jobs, and your balance |
-| `colabq logs ID [-f]` | A job's output |
+| `colabq status [-w]` | Waiting and running jobs, how far they are, and your balance. `-w` keeps it on screen |
+| `colabq logs ID [-f]` | A job's output. `-f` follows it, with live progress bars |
 | `colabq show ID` | One job in detail: why it ended, each attempt, git commit, Python, CUDA and packages |
 | `colabq cancel ID` | Stop a job. Results so far are copied back |
 | `colabq history` | Finished jobs and the units they used (estimate) |
 | `colabq shell --gpu t4` | An interactive shell on a Colab machine |
 | `colabq login` | Sign in to Colab and, if you like, Hugging Face |
 | `colabq doctor` | Check the setup |
+
+## Demos
+
+These, and the one at the top, were recorded on real Colab T4 machines. Waiting is
+shortened, and nothing else is changed.
+
+**Get a dataset onto the machine.** `#COLAB --data` downloads it before the script
+starts, straight to Colab.
+
+![A job downloads CIFAR-10 from Hugging Face with a progress bar, then uses it](https://raw.githubusercontent.com/nguyenldavid/colabq/main/demos/data.gif)
+
+```bash
+colabq submit data.sh      # has: #COLAB --data hf://datasets/uoft-cs/cifar10:/content/cifar10
+colabq logs 2 -f
+```
+
+**Queue many jobs.** An array, a job that waits for it, and a status that stays on
+screen.
+
+![A three-task array and a dependent job in the queue, with live progress, then both cancelled](https://raw.githubusercontent.com/nguyenldavid/colabq/main/demos/queue.gif)
+
+```bash
+colabq submit sweep.sh     # has: #SBATCH --array=0-2
+colabq submit --dependency=afterok:3 job.sh
+colabq status -w
+colabq cancel 4
+colabq cancel 3
+```
+
+**Open a shell.** The machine stops when you leave.
+
+![A shell opens on a Colab T4, nvidia-smi runs, and leaving stops the machine](https://raw.githubusercontent.com/nguyenldavid/colabq/main/demos/shell.gif)
+
+```bash
+colabq shell --gpu t4 --time 0:10:00
+```
+
+**Check before and after.** What a job would cost, how one ran, what was used, and
+whether a machine is still on.
+
+![The cost of a job that is not submitted, then the details of a finished job, the history and the setup check](https://raw.githubusercontent.com/nguyenldavid/colabq/main/demos/inspect.gif)
+
+```bash
+colabq submit --test-only --gpu a100,l4 --array 0-3 job.sh
+colabq show 1
+colabq history
+colabq doctor
+```
+
+The scripts and recordings are in [demos](https://github.com/nguyenldavid/colabq/tree/main/demos).
 
 ## Settings in a script
 

@@ -4,6 +4,7 @@
 __pycache__/
 *.pyc
 .ruff_cache/
+.pytest_cache/
 /dist/
 /build/
 *.egg-info/
@@ -12,7 +13,13 @@ __pycache__/
 .env.*
 *.pem
 *.key
+credentials.json
 .DS_Store
 .coverage
 .coverage.*
 coverage.xml
+
+# Job output, for example from trying the demos here
+slurm-*.out
+/demos/mnist/logs/
+/demos/mnist/results/

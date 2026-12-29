@@ -11,11 +11,17 @@ from helpers import Case, captured
 
 from colabq import colab, config, launcher, sync
 from colabq.backends import local
-from colabq.vm_runner import MORE
+from colabq.vm_runner import MORE, Meter
 
 
 def done(code=0, err=b""):
     return subprocess.CompletedProcess([], code, None, err)
+
+
+class Quick(Meter):
+    def end(self):
+        self.draw()
+        super().end()
 
 
 class LauncherCase(Case):
@@ -40,6 +46,15 @@ class LauncherCase(Case):
         return config.read_json(config.JOBS / "1/job.json")
 
 
+class SayBelowBar(Case):
+    def test_starts_below_an_unfinished_bar(self):
+        self.patch(launcher, "unfinished", True)
+        with captured() as (out, _):
+            launcher.say("a")
+            launcher.say("b")
+        self.assertEqual(out.text(), "\n[colab] a\n[colab] b\n")
+
+
 class Connection(LauncherCase):
     def test_ssh_retries_and_rewinds(self):
         sent = []
@@ -55,6 +70,17 @@ class Connection(LauncherCase):
         self.assertEqual(sent, [b"data", b"data"])
         self.assertEqual(out.getvalue(), b"partial")
         self.assertIn("ssh exit 255: dropped", (config.JOBS / "1/launcher.log").read_text())
+
+    def test_ssh_calls_again_between_tries(self):
+        order = []
+
+        def ssh(name, command):
+            order.append("ssh")
+            return done(0 if order.count("ssh") == 3 else 1)
+
+        self.patch(colab, "ssh", ssh)
+        self.job().ssh("x", again=lambda: order.append("again"))
+        self.assertEqual(order, ["ssh", "again", "ssh", "again", "ssh"])
 
     def test_ssh_gives_up(self):
         self.patch(colab, "ssh", mock.Mock(return_value=done(255, b"no route")))
@@ -268,6 +294,12 @@ class Finish(LauncherCase):
         self.assertEqual((self.work / "r").read_text(), "1")
         self.assertEqual(self.saved()["pack"], "77")
         self.assertIn("r", config.read_json(config.JOBS / "1/known.json"))
+
+    def test_transfers_are_drawn(self):
+        self.patch(launcher, "Meter", lambda *a: Quick(*a))
+        with captured() as (out, _), launcher.show("Uploading", lambda: 5, 10):
+            time.sleep(0.01)
+        self.assertRegex(out.text(), r"^\r\[colab\] Uploading:  50%\|█████     \| 5B/10B .*\n$")
 
     def test_close(self):
         self.job().close()

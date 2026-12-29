@@ -7,6 +7,7 @@ import sys
 import time
 from unittest import mock
 
+import helpers
 from helpers import SRC, Case, captured
 
 from colabq import __version__, cli, colab, config, cost, hub, sync
@@ -163,6 +164,93 @@ class Look(CliCase):
         local.update("1", state="PENDING")
         self.patch(cli.time, "sleep", mock.Mock(side_effect=KeyboardInterrupt))
         self.assertEqual(self.run_("logs", "1", "-f"), 130)
+
+    def test_logs_tidies_bars(self):
+        self.submit()
+        out = self.work / "slurm-1.out"
+        out.write_bytes(b"a\n\r 10%|# |\r 20%|## |")
+        self.run_("logs", "1")
+        self.assertEqual(self.out, "a\n 20%|## |")
+
+        def more(seconds):
+            self.assertEqual(sys.stdout.text(), "a\n")
+            out.write_bytes(out.read_bytes() + b"\r 30%|### |\nb\n")
+            local.update("1", state="COMPLETED")
+
+        self.patch(cli.time, "sleep", more)
+        self.run_("logs", "1", "-f")
+        self.assertEqual(self.out, "a\n 30%|### |\nb\n")
+
+    def terminal(self, *argv):
+        with mock.patch.object(helpers.Output, "isatty", lambda s: True):
+            return self.run_(*argv)
+
+    def test_logs_live(self):
+        self.submit()
+        config.write_json(config.WATCHER, {"next_try": time.time() + 125})
+        out = self.work / "slurm-1.out"
+        steps = [
+            lambda: out.write_bytes(b"\r 10%|\r 20%|"),
+            lambda: out.write_bytes(b"\r 10%|\r 20%|\r 30%|"),
+            lambda: local.update("1", state="COMPLETED"),
+        ]
+        self.patch(cli.time, "sleep", lambda s: steps.pop(0)())
+        self.assertEqual(self.terminal("logs", "1", "-f"), 0)
+        self.assertRegex(self.err, r"Waiting for 00:0\d \| waiting for a Colab machine \| next try in 02:0")
+        self.assertIn("\x1b[K", self.err)
+        self.assertEqual(self.out, " 20%|\r 30%|")
+        self.terminal("logs", "1")
+        self.assertEqual(self.out, " 30%|\n")
+
+    def test_how_far(self):
+        out = self.work / "o"
+        out.write_text("\rx: 50%|#| 1/2 [01:00<01:00, 1s/it]")
+        now = time.time()
+        for record, want in (
+            ({}, "50%, 01:00 left"), ({"stage": "granted"}, "starting"),
+            ({"stage": "running", "started": now, "minutes": 5}, "50%, 01:00 left"),
+            ({"stage": "running", "started": now - 270, "minutes": 5},
+             "50%, 01:00 left, may pass its time limit"),
+            ({"stage": "stopping"}, "stopping the machine"),
+        ):
+            self.assertEqual(cli.how_far(record, out), want)
+        self.assertEqual(cli.how_far({"stage": "setup"}, self.work / "none"), "setting up")
+
+    def test_no_estimate_from_the_first_steps(self):
+        out = self.work / "o"
+        out.write_text("\rx:   0%| | 1/28140 [00:01<9:41:16, 1.2s/it]")
+        record = {"stage": "running", "started": time.time(), "minutes": 5}
+        self.assertEqual(cli.how_far(record, out), "0%")
+
+    def test_status_watch(self):
+        self.assertEqual(self.run_("status", "-w"), 1)
+        self.assertIn("needs a terminal", self.err)
+        self.submit()
+        self.watch.reset_mock()
+        config.write_json(config.WATCHER, {"next_try": time.time() + 125})
+        steps = [lambda: None, lambda: local.update("1", state="COMPLETED")]
+        self.patch(cli.time, "sleep", lambda s: steps.pop(0)())
+        self.assertEqual(self.terminal("status", "-w"), 0)
+        self.assertEqual(self.out.count("\x1b[H"), 3)
+        self.assertIn("Next try in 02:0", self.out)
+        self.assertIn("No jobs waiting", self.out)
+        self.watch.assert_called_once()
+        self.submit()
+        self.patch(cli.time, "sleep", mock.Mock(side_effect=KeyboardInterrupt))
+        self.assertEqual(self.terminal("status", "-w"), 0)
+        self.patch(cli, "SLURM", True)
+        self.assertEqual(self.terminal("status", "-w"), 1)
+        self.assertIn("local queue only", self.err)
+
+    def test_show_a_running_job(self):
+        self.submit()
+        local.update("1", state="RUNNING")
+        (self.work / "slurm-1.out").write_text("Epoch 3/10\n")
+        config.write_json(config.JOBS / "1/job.json", {
+            "stage": "running", "gpu": "T4", "high_mem": False, "granted": time.time(),
+            "started": time.time() - 60, "minutes": 60})
+        self.run_("show", "1")
+        self.assertRegex(self.out, r"Progress: +epoch 3/10\nTime: +0:01:0\d of 1:00:00\n")
 
     def test_burn_rate(self):
         config.write_json(config.WATCHER, {"balance": 24.0})

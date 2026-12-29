@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -26,6 +27,7 @@ HERE = Path(__file__).resolve().parent
 HF = "huggingface_hub>=2,<3"
 MORE = 75
 SAVE_EVERY = float(os.environ.get("COLABQ_SAVE_EVERY", "600"))
+START_WAIT = float(os.environ.get("COLABQ_START_WAIT", "60"))
 STOP_GRACE = 30
 LIST = ".colabq-files.json"
 
@@ -181,6 +183,98 @@ def pack(ack=""):
     store("pending.json", {"id": pack_id, "files": now})
 
 
+def interval(seconds):
+    """Return seconds as MM:SS, or H:MM:SS from an hour, as tqdm does."""
+    minutes, s = divmod(int(seconds), 60)
+    h, m = divmod(minutes, 60)
+    return f"{h}:{m:02}:{s:02}" if h else f"{m:02}:{s:02}"
+
+
+def size(n):
+    """Return a number of bytes as text, such as 12.3MB."""
+    for unit in ("B", "kB", "MB"):
+        if n < 1000:
+            return f"{n:.3g}{unit}"
+        n /= 1000
+    return f"{n:.1f}GB"
+
+
+def bar(label, elapsed, done=None, total=None):
+    """Draw one line of progress in the style of tqdm.
+
+    Args:
+        label: What is being done.
+        elapsed: Seconds since it began.
+        done: Bytes so far, or None if that cannot be seen.
+        total: Bytes in all, or None if unknown.
+
+    Returns:
+        The text.
+    """
+    if done is None:
+        return f"{label}{f' {size(total)}' if total else ''} [{interval(elapsed)}]"
+    speed = done / elapsed if elapsed > 0 else 0
+    if not total:
+        return f"{label}: {size(done)} [{interval(elapsed)}, {size(speed)}/s]"
+    done = min(done, total)
+    eighths = int(80 * done / total)
+    blocks = "█" * (eighths // 8) + ("▏▎▍▌▋▊▉"[eighths % 8 - 1] if eighths % 8 else "")
+    left = interval((total - done) / speed) if speed else "?"
+    return (f"{label}: {100 * done // total:3.0f}%|{blocks:<10}| {size(done)}/{size(total)} "
+            f"[{interval(elapsed)}<{left}, {size(speed)}/s]")
+
+
+class Meter:
+    """Redraws a line of progress about once a second.
+
+    Draws nothing in the first two seconds, so short steps stay quiet.
+    """
+
+    def __init__(self, write, label, measure=None, total=None):
+        """Start the clock.
+
+        Args:
+            write: Called with the text to add to the output.
+            label: What is being done.
+            measure: Returns the bytes so far. None if that cannot be seen.
+            total: Bytes in all, if known.
+        """
+        self.write, self.label, self.measure, self.total = write, label, measure, total
+        self.start = time.time()
+        self.next = self.start + 2
+        self.width = 0
+
+    def tick(self):
+        """Redraw if it is time."""
+        if time.time() >= self.next:
+            self.draw()
+
+    def draw(self):
+        """Redraw now. A slow measurement is made less often."""
+        before = time.time()
+        with contextlib.suppress(OSError, ValueError):
+            text = bar(self.label, before - self.start, self.measure and self.measure(), self.total)
+            self.write(f"\r[colab] {text:<{self.width}}")
+            self.width = len(text)
+        self.next = time.time() + max(1, 10 * (time.time() - before))
+
+    def end(self):
+        """Finish the line, if one was drawn."""
+        if self.width:
+            self.draw()
+            self.write("\n")
+
+
+def disk_use(folder):
+    """Return the bytes a folder takes on disk, partly written files included."""
+    total = 0
+    for parent, _, names in os.walk(folder):
+        for name in names:
+            with contextlib.suppress(OSError):
+                total += os.lstat(os.path.join(parent, name)).st_blocks * 512  # noqa: PTH118
+    return total
+
+
 NOTEBOOK_ONLY = ("MPLBACKEND", "JPY_PARENT_PID", "GIT_PAGER", "PAGER", "CLICOLOR", "TERM")
 
 
@@ -202,6 +296,7 @@ class Runner:
         self.env["PYTHONUNBUFFERED"] = "1"
         self.env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
         self.env.setdefault("HF_HUB_DISABLE_UPDATE_CHECK", "1")
+        self.env.setdefault("TQDM_MININTERVAL", "1")
         if path("hf_token").exists() and "HF_TOKEN" not in self.job["env"]:
             self.env["HF_TOKEN"] = path("hf_token").read_text().strip()
         self.hf_dir = None
@@ -209,25 +304,34 @@ class Runner:
         self.saving = threading.Lock()
 
     def say(self, text):
-        """Write a line of colabq's own to the job's output."""
-        self.log.write(f"[colab] {text}\n".encode())
+        """Write a line of colabq's own to the job's output, below an unfinished bar."""
+        with path("log").open("rb") as f:
+            unfinished = f.seek(0, 2) and f.seek(-1, 2) >= 0 and f.read() != b"\n"
+        self.log.write(f"{chr(10) if unfinished else ''}[colab] {text}\n".encode())
 
-    def run(self, argv, stop_early=True, **kw):
+    def meter(self, label, measure=None, total=None):
+        """Return a Meter that draws in the job's output."""
+        return Meter(lambda text: self.log.write(text.encode()), label, measure, total)
+
+    def run(self, argv, stop_early=True, meter=None, **kw):
         """Run a command with its output in the log.
 
         Args:
             argv: The command.
             stop_early: Whether a cancellation or the time limit stops it.
+            meter: A Meter to keep up to date meanwhile. The command's output then
+                follows below it, once the command has ended.
             **kw: Passed to `subprocess.Popen`.
 
         Returns:
             A tuple of the exit code and why it was stopped: "cancelled", "timeout"
             or None.
         """
+        held = tempfile.TemporaryFile() if meter else None
         proc = subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
-            stdout=self.log,
+            stdout=held or self.log,
             stderr=subprocess.STDOUT,
             env=self.env,
             start_new_session=True,
@@ -238,7 +342,14 @@ class Runner:
             if stop_early and (why := self.told_to_stop()):
                 self.kill(proc)
                 break
+            if meter:
+                meter.tick()
             time.sleep(0.5)
+        if meter:
+            meter.end()
+            with held:
+                held.seek(0)
+                shutil.copyfileobj(held, self.log)
         return proc.wait(), why
 
     def told_to_stop(self):
@@ -317,7 +428,7 @@ class Runner:
         """
         Path(dest).mkdir(parents=True, exist_ok=True)
         self.say(f"Downloading {url} to {dest}")
-        start = time.time()
+        start, total = time.time(), None
         rest = url.removeprefix("hf://")
         if rest.startswith("buckets/"):
             argv = [self.hf(), "buckets", "sync", url, dest, "-q"]
@@ -329,14 +440,16 @@ class Runner:
             parts = rest.split("/")
             repo, sub = "/".join(parts[:2]), "/".join(parts[2:])
             repo, _, rev = repo.partition("@")
-            self.check_space(repo, kind, rev, sub, dest)
+            total = self.check_space(repo, kind, rev, sub, dest)
             argv = [self.hf(), "download", repo, "-q", "--repo-type", kind]
             argv += ["--local-dir", dest]
             if rev:
                 argv += ["--revision", rev]
             if sub:
                 argv += ["--include", sub, "--include", sub + "/*"]
-        code, why = self.run(argv)
+        had = disk_use(dest)
+        meter = self.meter("Downloading", lambda: max(0, disk_use(dest) - had), total)
+        code, why = self.run(argv, meter=meter)
         if why:
             return why
         if code:
@@ -353,6 +466,9 @@ class Runner:
             rev: A revision, or "" for the default one.
             sub: A folder or file in it, or "" for everything.
             dest: The folder it will go to.
+
+        Returns:
+            Its size in bytes.
 
         Raises:
             Failed: It does not fit, or its size cannot be read.
@@ -377,12 +493,14 @@ class Runner:
         self.say(f"{need / 1e9:.1f} GB to download, {free / 1e9:.0f} GB free")
         if need > free * 0.95:
             raise Failed(f"{repo} does not fit on this machine's disk")
+        return need
 
-    def save(self, stop_early=True):
+    def save(self, stop_early=True, show=False):
         """Upload every --save folder.
 
         Args:
             stop_early: Whether a cancellation or the time limit stops it.
+            show: Whether to draw progress. Not while the script writes output too.
 
         Returns:
             True if all of them worked.
@@ -392,7 +510,9 @@ class Runner:
             for src, dest in self.job["save"]:
                 before = scan(src, ())
                 sync = [self.hf(), "buckets", "sync"]
-                code, _ = self.run([*sync, src, dest, "-q"], stop_early)
+                total = sum(sig[0] for sig in before.values())
+                meter = self.meter("Saving", total=total) if show else None
+                code, _ = self.run([*sync, src, dest, "-q"], stop_early, meter)
                 after = scan(src, ())
                 sizes = {p: sig[0] for p, sig in after.items() if before.get(p) == sig}
                 if not code and self.listed.get(dest) != sizes:
@@ -478,7 +598,7 @@ class Runner:
             script.chmod(0o700)
             code, why = self.run([script, *self.job["args"]], cwd=self.job["workdir"])
         done.set()
-        saved = self.save(stop_early=False) if self.job["save"] else True
+        saved = self.save(stop_early=False, show=True) if self.job["save"] else True
         return (128 - code if code < 0 else code), why, saved
 
     def machine(self):
@@ -557,7 +677,7 @@ def run():
 
 def wait_started():
     """Wait up to a minute for the notebook cell to start the job."""
-    for _ in range(600):
+    for _ in range(int(START_WAIT * 10)):
         if path("started").exists():
             return
         time.sleep(0.1)

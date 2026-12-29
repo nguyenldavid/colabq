@@ -49,7 +49,7 @@ class Watcher:
         Args:
             **changes: The fields to set.
         """
-        self.status.update(changes, updated=time.time())
+        self.status.update(changes, next_try=self.next_try, updated=time.time())
         config.write_json(config.WATCHER, self.status)
 
     def machines(self):

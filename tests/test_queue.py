@@ -32,6 +32,7 @@ ENV = {
     "COLABQ_REMOTE": str(FAKE / "machines/{session}/content"),
     "COLABQ_TICK": "0.3", "COLABQ_INTERVAL": "1", "COLABQ_WAIT": "0.1",
     "COLABQ_MAX_MACHINES": "8", "COLABQ_SYNC_EVERY": "2", "COLABQ_SAVE_EVERY": "2",
+    "COLABQ_START_WAIT": "5",
     "PATH": f"{ROOT / 'path'}:{Path(sys.executable).parent}:{os.environ['PATH']}",
     "COLAB_APPROVE": "1", "API_KEY": OTHER_SECRET,
     **({} if SLURM else {"PYTHONPATH": str(SRC)}),
@@ -164,6 +165,10 @@ echo SHOULD-NOT-RUN
         cls.limit = Job("limit", "trap '' TERM; echo begun > part.txt; echo begun; sleep 300", minutes=1)
         cls.cancel = Job("cancel", "trap 'echo cleanup > c.txt; exit 0' TERM; echo begun; sleep 300 & wait")
         cls.drop = Job("drop", "for i in $(seq 1 40); do echo line$i; sleep 0.3; done")
+        cls.bars = Job("bars", r"""
+for i in 10 20 42; do printf '\rtrain: %s%%|####      | %s/100 [00:10<00:14,  4.0it/s]' $i $i; sleep 0.5; done
+touch drawn; sleep 6; printf '\rtrain: 100%%|##########| 100/100 [00:25<00:00,  4.0it/s]\nend\n'
+""")
         cls.array = Job("array", "echo task $SLURM_ARRAY_TASK_ID > t$SLURM_ARRAY_TASK_ID.txt", "--array=1-3")
         cls.after = Job("after", "date +%s.%N", f"--dependency=afterok:{cls.array.id}")
         cls.retry = Job("retry", "echo got it", gpu="G4")
@@ -177,8 +182,17 @@ echo 7 > {ROOT}/ck3/step; echo kept > note.txt; echo first; sleep 300
 """)
         cls.lost_twice = Job("twice", "#COLAB --retries=1\necho run ${SLURM_RESTART_COUNT:-0}; sleep 300")
         cls.wrong = Job("wrong", "#COLAB --retries 2\necho once; exit 3")
+        cls.seen = ""
+        cls.watching = threading.Thread(target=cls.look, daemon=True)
+        cls.watching.start()
         cls.losing = threading.Thread(target=cls.lose, daemon=True)
         cls.losing.start()
+
+    @classmethod
+    def look(cls):
+        while "42%" not in cls.seen and cls.bars.state() in ("PENDING", "RUNNING"):
+            cls.seen = colabq("status").stdout
+            time.sleep(0.5)
 
     @classmethod
     def lose(cls):
@@ -190,6 +204,18 @@ echo 7 > {ROOT}/ck3/step; echo kept > note.txt; echo first; sleep 300
         for n in "01":
             cls.lost_twice.wait(lambda n=n: f"run {n}" in cls.lost_twice.out(), 200)
             take(cls.lost_twice)
+
+    def test_progress(self):
+        j = self.bars
+        self.assertEqual(j.done()[0], "COMPLETED", j.out())
+        raw = (j.dir / f"slurm-{j.id}.out").read_bytes()
+        self.assertEqual(raw.count(b"\rtrain: "), 4)
+        if not SLURM:
+            self.watching.join(60)
+            self.assertIn("42%, 00:14 left", self.seen)
+        shown = colabq("logs", j.id).stdout
+        self.assertEqual(shown.count("train: "), 1, shown)
+        self.assertIn("train: 100%|##########| 100/100 [00:25<00:00,  4.0it/s]\nend\n", shown)
 
     def test_resume_on_another_machine(self):
         j = self.resume
@@ -400,6 +426,16 @@ class Faults(unittest.TestCase):
         self.assertTrue((j.dir / "x.txt").exists())
         calls = [json.loads(x) for x in (FAKE / "calls").read_text().splitlines()]
         self.assertEqual(sum(c[1] == "new" and c[2]["-s"] == f"colabq-{j.id}" for c in calls), 1)
+
+    def test_connection_lost_at_the_start(self):
+        (FAKE / "drop_exec").touch()
+        j = Job("lost_start", "echo ran >> ran.txt")
+        self.assertEqual(j.done()[0], "COMPLETED", j.out())
+        self.assertFalse((FAKE / "drop_exec").exists())
+        self.assertEqual((j.dir / "ran.txt").read_text(), "ran\n")
+        calls = [json.loads(x) for x in (FAKE / "calls").read_text().splitlines()]
+        execs = [c for c in calls if c[1] == "exec" and c[2]["-s"] == f"colabq-{j.id}"]
+        self.assertEqual(len(execs), 2)
 
     def test_machine_taken_away(self):
         j = Job("taken", "echo begun; echo 1 > p.txt; sleep 300")

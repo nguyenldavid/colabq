@@ -544,7 +544,7 @@ def describe(job_id):
     """Return what `colabq show` prints about a job or each task of an array."""
     return [
         {"id": j["id"], "name": j["name"], "state": j["state"], "note": j["comment"],
-         "folder": j["workdir"], "stdout": j["stdout"]}
+         "folder": j["workdir"], "stdout": j["stdout"], "submitted": j["submitted"]}
         for j in matching(job_id)
     ]
 

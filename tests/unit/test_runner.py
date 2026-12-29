@@ -102,6 +102,34 @@ class HuggingFace(RunnerCase):
             self.assertIsNone(r.fetch(url, str(self.work)))
             self.assertIn(want + "\n", self.log())
 
+    def test_download_is_drawn(self):
+        self.tools(f"head -c 40960 /dev/zero > {self.work}/part; echo mid; sleep 1.2; echo last", size="81920")
+        r = self.runner()
+        real = vm.Meter
+
+        def quick(*a):
+            m = real(*a)
+            m.next = 0
+            return m
+
+        self.patch(vm, "Meter", quick)
+        r.fetch("hf://datasets/me/d", str(self.work))
+        self.assertRegex(self.log(), r"\n\[colab\] Downloading: +\d+%\|.*\| 41kB/81\.9kB \[")
+        self.assertRegex(self.log(), r"B/s\]\nhf download .*\nmid\nlast\n\[colab\] Downloaded")
+        out = self.box / "out"
+        out.mkdir()
+        (out / "a").write_bytes(b"x" * 1500)
+        r.job["save"] = [[str(out), "hf://buckets/me/b"]]
+        r.save(show=True)
+        self.assertIn("\n[colab] Saving 1.5kB [00:00]", self.log())
+
+    def test_own_lines_start_below_an_unfinished_bar(self):
+        r = self.runner()
+        r.log.write(b"\r 10%|")
+        r.say("a")
+        r.say("b")
+        self.assertEqual(self.log(), "\n 10%|\n[colab] a\n[colab] b\n")
+
     def test_fetch_fails(self):
         self.tools("exit 1")
         with self.assertRaisesRegex(vm.Failed, "could not download"):

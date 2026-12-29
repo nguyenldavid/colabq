@@ -12,5 +12,8 @@ First version.
 - `--retries`: jobs that lose their machine wait for another and get their saved
   files back
 - `colabq show`: attempts, git commit and software of each job
+- Progress: `tqdm` and Keras bars in `status`, `show` and `logs`, bars for uploads and
+  downloads, and `status --watch`
 - `--test-only`, `--dependency=singleton`, and units per hour in `status`
+- A connection lost while a job starts no longer fails the job
 - Machines release themselves if nobody collects the results

@@ -14,6 +14,7 @@ colabq submit ──> queue ──> watcher ──────────> laun
 | Watcher | `watcher.py` | Asks for machines, oldest job first. Cleans up after launchers that died |
 | Launcher | `launcher.py` | Takes one job from granted machine to stopped machine |
 | Runner | `vm_runner.py` | Runs on Colab. Standard library only |
+| Progress | `progress.py` | Finds progress in the output, and tidies bars for display |
 | Copying | `sync.py` | What is sent, what comes back, and conflicts |
 | Colab | `colab.py` | Every call to the Colab CLI, and what its answers mean |
 | Cost | `cost.py` | Estimate and question at submit |
@@ -40,7 +41,18 @@ The launcher sends the folder and a small runner over `colab ssh`, then starts t
 runner in a notebook cell with `colab exec`. The cell runs for as long as the
 script does. The runner writes output and the exit code to files on the machine.
 The launcher reads from where it left off, so a lost connection loses no output,
-and the script is never started twice on one machine.
+and the script is never started twice on one machine. If the script has not started
+within a minute, the launcher runs the cell again.
+
+## Progress
+
+There is no separate channel for progress. Bars from the script and from colabq are
+written to the job's output with `\r`, and are read back from its last 8 KB. The file
+is never tidied, because the launcher continues by its length on the machine.
+
+- Upload: the position in the file that `colab ssh` is reading.
+- `--data`: the disk space the target folder takes, against the size Hugging Face lists.
+- colabq draws nothing while the script runs, so that it can't cut into its bars.
 
 ## Retrying
 

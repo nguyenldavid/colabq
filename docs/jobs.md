@@ -6,6 +6,7 @@
 - [Your folder](#your-folder)
 - [Large files](#large-files)
 - [Losing the machine](#losing-the-machine)
+- [Progress](#progress)
 - [Looking at a job](#looking-at-a-job)
 - [Environment variables](#environment-variables)
 - [On the Colab machine](#on-the-colab-machine)
@@ -157,6 +158,31 @@ A job is not retried after an error in the script, at its time limit, or if you
 cancel it. It is also not retried if colabq can't confirm that the old machine is
 gone, or if your computer was out of touch for longer than `release_minutes`,
 because the job may have ended in the meantime.
+
+## Progress
+
+```console
+$ colabq status
+ID  NAME   STATE    TIME     LIMIT    PROGRESS            NOTE
+12  train  RUNNING  0:41:10  4:00:00  42%, 55:12 left     on Colab A100
+13  eval   PENDING  -        1:00:00  -                   waiting for a Colab machine
+```
+
+- `colabq status -w` keeps this on screen. `colabq logs ID -f` shows progress bars
+  live and, while the job waits, for how long and when Colab is asked again.
+- PROGRESS is read from the end of the job's output. It understands `tqdm` (and so
+  the Hugging Face Trainer), Keras, and lines such as `epoch 3/10`. The time left is
+  the bar's own estimate, so with nested bars it is that of the one drawn last.
+- Below 1% no time left is shown, because the first steps are often slow.
+- `may pass its time limit` means that the bar expects to need longer than `--time`
+  leaves.
+- colabq draws bars too: for your folder on its way to Colab, `--data`, copying back
+  at the end and the last `--save`. The total isn't always known, and an upload to
+  `--save` shows only its size and the time.
+- The output file keeps every redraw. `colabq logs` prints only the last one of each
+  bar. `tqdm` redraws once a second; to change that, set `TQDM_MININTERVAL` and send
+  it with `#COLAB --env`.
+- In the Slurm edition, `colabq show` and `colabq logs` have this, `status` does not.
 
 ## Looking at a job
 

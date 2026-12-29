@@ -1,7 +1,9 @@
 """The colabq command."""
 
 import argparse
+import contextlib
 import importlib.util
+import io
 import os
 import platform
 import re
@@ -13,7 +15,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import __version__, backends, colab, config, cost, hub
+from . import __version__, backends, colab, config, cost, hub, progress
 from .directives import BadRequest
 
 SLURM = config.BACKEND == "slurm"
@@ -21,6 +23,10 @@ REASONS = {
     "lost": "Colab took the machine away", "timeout": "reached its time limit",
     "killed": "killed on the machine, perhaps for using too much memory",
     "setup": "could not start; see its output", "cancelled": "cancelled",
+}
+STAGES = {
+    "granted": "starting", "setup": "setting up", "collecting": "copying back",
+    "stopping": "stopping the machine",
 }
 SUBMIT_HELP = """usage: colabq submit [options] SCRIPT [arguments]
        colabq submit [options] --wrap "COMMAND"
@@ -100,6 +106,32 @@ def ran(record):
     return clock(record.get("ended", time.time()) - record["started"])
 
 
+def how_far(record, stdout):
+    """Describe how far a running job is.
+
+    Args:
+        record: The contents of its job.json.
+        stdout: The path of its output.
+
+    Returns:
+        A short text, or "".
+    """
+    stage = record.get("stage")
+    if stage in ("granted", "stopping"):
+        return STAGES[stage]
+    text, left = progress.latest(stdout)
+    limit = record.get("started", 0) + record.get("minutes", 0) * 60
+    if stage == "running" and left and time.time() + left > limit:
+        text += ", may pass its time limit"
+    return text or STAGES.get(stage, "")
+
+
+def next_try(seen):
+    """Return "next try in MM:SS" from the contents of watcher.json, or ""."""
+    wait = seen.get("next_try", 0) - time.time()
+    return f"next try in {progress.interval(wait)}" if wait > 0 else ""
+
+
 def submit(argv):
     """Queue a script.
 
@@ -130,11 +162,45 @@ def submit(argv):
 
 def status(a):
     """Show waiting and running jobs, and restart the watcher if needed."""
+    if not a.watch:
+        return jobs_now()[0]
+    if SLURM:
+        print("--watch works with the local queue only; try: watch squeue", file=sys.stderr)
+        return 1
+    if not sys.stdout.isatty():
+        print("--watch needs a terminal", file=sys.stderr)
+        return 1
+    rounds = 0
+    try:
+        while True:
+            text = io.StringIO()
+            with contextlib.redirect_stdout(text):
+                code, more = jobs_now(wake=rounds % 30 == 0)
+            screen = text.getvalue().replace("\n", "\x1b[K\n")
+            print(f"\x1b[H{screen}\x1b[J", end="", flush=True)
+            if not more:
+                return code
+            rounds += 1
+            time.sleep(2)
+    except KeyboardInterrupt:
+        print()
+        return 0
+
+
+def jobs_now(wake=True):
+    """Print the jobs that are waiting or running.
+
+    Args:
+        wake: Whether to restart the watcher if there are any.
+
+    Returns:
+        A tuple of the exit code and whether there are any.
+    """
     seen = notices()
     if SLURM:
         if time.time() - seen.get("updated", 0) > 600:
             print("The watcher is not running: sudo systemctl status colab-watcher")
-        return subprocess.run(["squeue"]).returncode
+        return subprocess.run(["squeue"]).returncode, True
     from .backends import local
 
     rows = []
@@ -143,13 +209,19 @@ def status(a):
             continue
         since = clock(time.time() - j["started"]) if j.get("started") else "-"
         limit = clock(j["minutes"] * 60)
-        rows.append((j["id"], j["name"][:24], j["state"], since, limit, j["comment"]))
-    if rows:
-        local.start_watcher()
-        table(rows, ("ID", "NAME", "STATE", "TIME", "LIMIT", "NOTE"))
-    else:
+        far = ""
+        if j["state"] == "RUNNING":
+            far = how_far(config.read_json(config.JOBS / j["id"] / "job.json", {}), j["stdout"])
+        rows.append((j["id"], j["name"][:24], j["state"], since, limit, far or "-", j["comment"]))
+    if not rows:
         print("No jobs waiting or running.")
-    return 0
+        return 0, False
+    if wake:
+        local.start_watcher()
+    table(rows, ("ID", "NAME", "STATE", "TIME", "LIMIT", "PROGRESS", "NOTE"))
+    if all(r[2] == "PENDING" for r in rows) and (soon := next_try(seen)):
+        print(soon.capitalize())
+    return 0, True
 
 
 def cancel(a):
@@ -168,28 +240,56 @@ def cancel(a):
     return 1 if missed else 0
 
 
+def waiting(backend, job_id):
+    """Describe a waiting job in one line that fits the terminal."""
+    j = (backend.describe(job_id) or [{}])[0]
+    since = f" for {progress.interval(time.time() - j['submitted'])}" if "submitted" in j else ""
+    parts = (f"Waiting{since}", j.get("note"), next_try(config.read_json(config.WATCHER, {})))
+    return " | ".join(filter(None, parts))[:shutil.get_terminal_size().columns - 1]
+
+
 def logs(a):
-    """Print a job's output, and keep printing with --follow."""
+    """Print a job's output, and keep printing with --follow.
+
+    Of each progress bar only the last redraw is printed, except live on a terminal.
+    """
     backend = backends.current()
     out = backend.about(a.id)["stdout"]
     if not out:
         print(f"No job {a.id}", file=sys.stderr)
         return 1
     offset = 0
+    live = a.follow and sys.stdout.isatty()
+    hint = False
     try:
         while True:
-            over = backend.state(a.id) not in ("PENDING", "RUNNING", "DEAD", "COMPLETING", None)
+            state = backend.state(a.id)
+            over = state not in ("PENDING", "RUNNING", "DEAD", "COMPLETING", None)
+            if hint:
+                print("\r\x1b[K", end="", file=sys.stderr, flush=True)
+                hint = False
             if Path(out).exists():
                 with open(out, "rb") as f:
                     f.seek(offset)
                     data = f.read()
+                if a.follow and not live and not over:
+                    data = data[:data.rfind(b"\n") + 1]
+                if not live or not offset:
+                    shown = progress.collapse(data, live)
+                    if not live and sys.stdout.isatty() and shown[-1:] not in (b"", b"\n"):
+                        shown += b"\n"
+                else:
+                    shown = data
                 offset += len(data)
-                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.write(shown)
                 sys.stdout.buffer.flush()
             elif not a.follow:
-                print(f"No output yet: job {a.id} is {backend.state(a.id)}", file=sys.stderr)
+                print(f"No output yet: job {a.id} is {state}", file=sys.stderr)
             if over or not a.follow:
                 return 0
+            if live and state == "PENDING" and sys.stderr.isatty():
+                print(waiting(backend, a.id), end="", file=sys.stderr, flush=True)
+                hint = True
             time.sleep(1)
     except KeyboardInterrupt:
         return 130
@@ -270,9 +370,12 @@ def describe(j):
     note = j["note"] if own_note else reason(record, j["note"])
     env = config.read_json(folder / "environment.json")
     commit = record.get("commit")
+    running = j["state"] == "RUNNING" and record.get("minutes")
     lines = [
         ("Job", f"{j['id']} ({j['name']})"),
         ("State", j["state"] + (f": {note}" if note else "")),
+        ("Progress", running and how_far(record, j["stdout"])),
+        ("Time", running and f"{ran(record)} of {clock(record['minutes'] * 60)}"),
         ("Folder", j["folder"]),
         ("Output", j["stdout"]),
         ("Commit", commit and commit + (" with uncommitted changes" if record["changed"] else "")),
@@ -447,7 +550,8 @@ def parser():
     how.add_argument("--adc", action="store_true",
                      help="use `gcloud auth application-default login`")
     commands.add_parser("submit", help="queue a script (see colabq submit --help)")
-    add(status, "show waiting and running jobs")
+    q = add(status, "show waiting and running jobs, and how far they are")
+    q.add_argument("-w", "--watch", action="store_true", help="keep it on screen until all end")
     q = add(logs, "print a job's output")
     q.add_argument("id")
     q.add_argument("-f", "--follow", action="store_true", help="keep printing until it ends")

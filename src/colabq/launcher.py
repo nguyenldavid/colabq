@@ -18,14 +18,15 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import backends, colab, config, hub, sync
+from . import backends, colab, config, hub, progress, sync
 from .directives import BadRequest, expand, parse_script
-from .vm_runner import MORE, add_file
+from .vm_runner import MORE, Meter, add_file
 
 SYNC_EVERY = float(os.environ.get("COLABQ_SYNC_EVERY", "180"))
 CANCEL_WAIT = 480
 HERE = Path(__file__).resolve().parent
 HEADER_LINES = 2
+unfinished = False
 
 KEEP_LOCAL = ("SLURM_CONF", "SLURM_SCRIPT")
 
@@ -39,8 +40,27 @@ class Cancelled(Exception):
 
 
 def say(text):
-    """Write a line of colabq's own to the job's output."""
-    print(f"[colab] {text}", flush=True)
+    """Write a line of colabq's own to the job's output, below an unfinished bar."""
+    global unfinished
+    print(f"{chr(10) if unfinished else ''}[colab] {text}", flush=True)
+    unfinished = False
+
+
+def show(label, measure, total=None):
+    """Draw progress in the job's output while a block runs.
+
+    Args:
+        label: What is being done.
+        measure: Returns the bytes so far.
+        total: Bytes in all, if known.
+
+    Returns:
+        A context manager.
+    """
+    def write(text):
+        print(text, end="", flush=True)
+
+    return progress.shown(Meter(write, label, measure, total))
 
 
 def remote_env(env, workdir, names=()):
@@ -122,12 +142,13 @@ class Job:
         self.state.update(changes)
         config.write_json(self.dir / "job.json", self.state)
 
-    def ssh(self, command, tries=8, **kw):
+    def ssh(self, command, tries=8, again=None, **kw):
         """Run a command on the machine, riding out dropped connections.
 
         Args:
             command: The shell command.
             tries: How often to try.
+            again: Called before each further try.
             **kw: Passed to `colab.ssh`. With stoppable=False the command also runs
                 after the job is cancelled.
 
@@ -143,6 +164,8 @@ class Job:
         for attempt in range(tries):
             if self.cancelled and kw.get("stoppable", True):
                 raise Cancelled
+            if attempt and again:
+                again()
             args = {k: v for k, v in kw.items() if k != "stoppable"}
             if hasattr(args.get("stdin"), "seek"):
                 args["stdin"].seek(0)
@@ -221,14 +244,15 @@ class Job:
         with tempfile.TemporaryFile(dir=self.dir) as f:
             known = sync.push(workdir, f, say)
             config.write_json(self.dir / "known.json", known)
-            self.ssh(
-                f"mkdir -p {quoted} && tar xzf - --no-same-owner -C {quoted}"
-                f" && {self.runner} baseline",
-                stdin=f,
-                timeout=1800,
-            )
+            with show("Uploading", lambda: os.lseek(f.fileno(), 0, os.SEEK_CUR), f.tell()):
+                self.ssh(
+                    f"mkdir -p {quoted} && tar xzf - --no-same-owner -C {quoted}"
+                    f" && {self.runner} baseline",
+                    stdin=f,
+                    timeout=1800,
+                )
         self.run_cell()
-        self.ssh(f"{self.runner} wait-started")
+        self.ssh(f"{self.runner} wait-started", again=self.run_cell)
         self.save(stage="running", started=time.time())
         (self.dir / "ready").touch()
 
@@ -236,7 +260,8 @@ class Job:
         """Start the job in a notebook cell, which runs until the script ends.
 
         The cell carries on if this connection drops. A shell gets a cell that
-        ends at once, so Colab's idle timeout applies to it as usual.
+        ends at once, so Colab's idle timeout applies to it as usual. Safe to
+        repeat if the connection dropped too early: the runner starts only once.
         """
         code = self.dir / "cell.py"
         code.write_text(
@@ -265,6 +290,7 @@ class Job:
         Raises:
             Lost: The machine is gone.
         """
+        global unfinished
         argv = colab.ssh_argv(
             self.name, f"{self.runner} follow {self.state['offset']} {seconds}"
         )
@@ -281,6 +307,7 @@ class Job:
                 if chunk:
                     sys.stdout.buffer.write(chunk)
                     sys.stdout.buffer.flush()
+                    unfinished = not chunk.endswith(b"\n")
                     self.save(offset=self.state["offset"] + len(chunk))
                 elif chunk == b"":
                     break
@@ -302,18 +329,21 @@ class Job:
             self.save(seen=time.time())
         return code == 0
 
-    def copy_back(self, tries=8):
+    def copy_back(self, tries=8, visible=False):
         """Fetch the files that changed on the machine.
 
         Args:
             tries: How often to try.
+            visible: Whether to draw progress. Not while the script writes output too.
         """
         known = config.read_json(self.dir / "known.json", {})
         with tempfile.NamedTemporaryFile(dir=self.dir) as f:
-            self.ssh(
-                f"{self.runner} pack {self.state.get('pack', '')}",
-                stdout=f, tries=tries, timeout=1800, stoppable=False,
-            )
+            drawn = show("Copying back", lambda: os.fstat(f.fileno()).st_size)
+            with drawn if visible else contextlib.nullcontext():
+                self.ssh(
+                    f"{self.runner} pack {self.state.get('pack', '')}",
+                    stdout=f, tries=tries, timeout=1800, stoppable=False,
+                )
             f.flush()
             pack = sync.pull(f.name, self.state["workdir"], known, self.id, say)
         config.write_json(self.dir / "known.json", known)
@@ -366,7 +396,7 @@ class Job:
             config.write_json(self.dir / "environment.json", found)
         self.save(result=result)
         try:
-            self.copy_back()
+            self.copy_back(visible=True)
         except (RuntimeError, OSError, sync.SyncError, tarfile.TarError) as e:
             say(f"Could not copy results back: {e}")
             result["code"] = result["code"] or 1

@@ -2,7 +2,8 @@
 """Stands in for `colab`: machines are folders, ssh is a local shell.
 
 $FAKE/answers holds one answer per line for `new`: ok, 503, 412, 400, 429, auth
-or timeout. The last one repeats. $FAKE/down makes every connection fail.
+or timeout. The last one repeats. $FAKE/down makes every connection fail, and
+$FAKE/drop_exec the next `exec`.
 """
 import json
 import os
@@ -90,6 +91,9 @@ elif cmd == "stop":
 elif cmd == "exec":
     if (FAKE / "down").exists() or not box.exists():
         fail("[colab] could not connect")
+    if (FAKE / "drop_exec").exists():
+        (FAKE / "drop_exec").unlink()
+        fail("RuntimeError: Connection was lost.")
     subprocess.run(["sh", "-c", '"$0" "$1" >/dev/null 2>&1 &', sys.executable, opt["-f"]],
                    cwd=box / "content", start_new_session=True)
     while box.exists() and not (box / "content/_colabq/exit.json").exists():
