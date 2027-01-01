@@ -39,7 +39,8 @@ class LauncherCase(Case):
     def job(self, **state):
         config.write_json(config.JOBS / "1/job.json", {
             "job": "1", "session": "colabq-1", "gpu": "T4", "stage": "granted", "minutes": 10,
-            "offset": 0, "workdir": str(self.work), "started": time.time(), **state})
+            "offset": 0, "workdir": str(self.work), "granted": time.time(), "started": time.time(),
+            **state})
         return launcher.Job(1)
 
     def saved(self):
@@ -307,6 +308,19 @@ class Finish(LauncherCase):
         with captured() as (out, _), launcher.show("Uploading", lambda: 5, 10):
             time.sleep(0.01)
         self.assertRegex(out.text(), r"^\r\[colab\] Uploading:  50%\|█████     \| 5B/10B .*\n$")
+
+    def test_close_gives_up_only_on_an_old_machine_it_cannot_ask_about(self):
+        self.stop.return_value = False
+        old, recent = time.time() - 25.1 * 3600, time.time() - 24.5 * 3600
+        for granted, alive, stage in ((old, True, "stopping"), (recent, None, "stopping"),
+                                      (old, None, "done")):
+            self.alive.return_value = alive
+            self.job(granted=granted).close()
+            self.assertEqual(self.saved()["stage"], stage, (granted, alive))
+        self.assertEqual(self.saved()["stopped"] - old, 24 * 3600)
+        job = self.job(granted=old, seen=time.time(), retries=1)
+        job.close()
+        self.assertFalse(job.requeue())
 
     def test_close(self):
         self.job().close()

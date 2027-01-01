@@ -44,6 +44,20 @@ The launcher reads from where it left off, so a lost connection loses no output,
 and the script is never started twice on one machine. If the script has not started
 within a minute, the launcher runs the cell again.
 
+## Load on your computer
+
+The watcher looks at the queue every 10 seconds. That reads only files that changed.
+Starting the Colab CLI is the expensive part, at about a second of CPU time and 80 MB,
+so nothing may start it on every look:
+
+- While jobs wait: once per round for the machines there are and once for every GPU type.
+  Not at all if the balance covers none of the jobs.
+- While the queue is paused: after a minute, then with waits that double up to 5 minutes.
+- While a job runs: every 10 minutes for the balance and the machine's price. The
+  launcher keeps one connection open and renews it every 3 minutes, when it copies
+  files back.
+- After a launcher died: at once, then with waits that double up to 5 minutes.
+
 ## Progress
 
 There is no separate channel for progress. Bars from the script and from colabq are
@@ -75,7 +89,8 @@ requeue a job only from that moment, so it never repeats one by itself.
 | Your computer sleeps or is off | The job continues to its time limit. If nobody collects the results within 60 minutes after that, the machine releases itself with the request behind Colab's `google.colab.runtime.unassign()` |
 | The job is killed on the machine, for example for using too much memory | Noticed within seconds. The job fails and the machine is stopped |
 | Colab ends the session | The job ends as `PREEMPTED`, or waits for another machine if it has retries left. Files already copied back or saved are kept |
-| Stopping the machine fails | Tried again until Colab no longer lists it |
+| Stopping the machine fails | Tried again until Colab no longer lists it, with waits that double up to 5 minutes. If Colab can't be asked, for example because the sign-in has expired, the machine is taken to be gone 25 hours after it was granted. The job is then not retried |
+| The state folder is deleted | The watcher ends |
 
 ## Security
 

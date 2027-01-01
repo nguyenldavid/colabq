@@ -4,6 +4,8 @@ By default they test the local queue. With COLABQ_BACKEND=slurm they test the
 Slurm edition installed on this machine; stop colab-watcher first. Each test
 starts its own watcher with short intervals, and the jobs run side by side.
 """
+import contextlib
+import fcntl
 import json
 import os
 import shutil
@@ -73,11 +75,53 @@ echo "uv $2 $last"
     start_watcher()
 
 
+def holder(path):
+    """Return the process holding a lock, 0 if it is not known yet, or None if it is free."""
+    try:
+        with open(path) as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return int(f.read() or 0)
+    except (FileNotFoundError, ValueError):
+        pass
+    return None
+
+
+def stop_everything():
+    """Stop every process these tests started, also those colabq started by itself.
+
+    `colabq submit` starts watchers that wait for the lock and take over when the
+    first one ends. They outlived the tests, and kept the computer busy for days.
+    """
+    watcher.terminate()
+    watcher.wait()
+    end = time.time() + 30
+    with open(STATE / "watcher.lock", "a") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() > end:
+                    raise
+                if pid := holder(STATE / "watcher.lock"):
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+                time.sleep(0.1)
+        for path in STATE.glob("jobs/*/lock"):
+            if pid := holder(path):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+        subprocess.run(["pkill", "-KILL", "-f", str(ROOT)])
+        (STATE / "watcher.lock").unlink()
+
+
 def tearDownModule():
     if SLURM:
         subprocess.run(["scancel", "--me"])
-    time.sleep(1)
-    watcher.terminate()
+        time.sleep(1)
+    stop_everything()
     if "--keep" not in sys.argv and not os.environ.get("KEEP"):
         shutil.rmtree(ROOT, ignore_errors=True)
 

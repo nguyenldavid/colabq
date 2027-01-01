@@ -374,6 +374,22 @@ def start_watcher():
         )
 
 
+def watched():
+    """Return whether the background process is running.
+
+    It may be about to end if no job is waiting or running, so `submit` always starts
+    another, which takes over or leaves.
+    """
+    try:
+        with open(config.STATE / "watcher.lock") as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
 def busy():
     """Return whether any job is waiting or running."""
     return any(j["state"] not in FINAL for j in jobs())

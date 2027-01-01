@@ -4,6 +4,7 @@ As a program it is called by the Slurm cli_filter plugin and prints an approval
 token if you say yes; the submit plugin rejects jobs whose token does not match.
 """
 
+import contextlib
 import json
 import os
 import sys
@@ -15,6 +16,7 @@ from .directives import GPUS, BadRequest, array_size, minutes, parse_script, sba
 
 RATES = {"CPU": 0.08, "T4": 1.2, "L4": 1.71, "A100": 7.52, "G4": 8.71}
 ERROR_NOTE = "Note: --error stays empty; error messages go to the --output file."
+known = {}
 
 
 def rate_key(gpu, high_mem):
@@ -82,9 +84,27 @@ def attempts(record):
 
 
 def machines():
-    """List the records of jobs whose machine is not confirmed gone."""
-    states = map(config.read_json, sorted(config.JOBS.glob("*/job.json")))
-    return [s for s in states if s and s.get("stage") != "done"]
+    """List the records of jobs whose machine is not confirmed gone.
+
+    A record is read again only if it was replaced, so a long history costs little.
+    """
+    found = {}
+    with contextlib.suppress(FileNotFoundError), os.scandir(config.JOBS) as entries:
+        for entry in entries:
+            path = f"{entry.path}/job.json"
+            try:
+                st = os.stat(path)  # noqa: PTH116
+            except OSError:
+                continue
+            mark = (st.st_ino, st.st_mtime_ns)
+            seen = known.get(path)
+            if not seen or seen[0] != mark:
+                record = config.read_json(path)
+                seen = (mark, record if record and record.get("stage") != "done" else None)
+            found[path] = seen
+    known.clear()
+    known.update(found)
+    return [record for _, (_, record) in sorted(found.items()) if record]
 
 
 def reserved(records):

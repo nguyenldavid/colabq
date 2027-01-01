@@ -16,8 +16,11 @@ if not config.FAKE_COLAB:
     INTERVAL = max(INTERVAL, 120)
 TICK = float(os.environ.get("COLABQ_TICK", "10"))
 MAX_BACKOFF = 1800
+MAX_PAUSE = 300
 LOCK_WAIT = 15
 START_WAIT = 300
+MAX_RECOVER_WAIT = 300
+BALANCE_AGE = 600
 
 backend = backends.current()
 
@@ -27,6 +30,16 @@ def log(text):
     print(f"{time.strftime('%F %T')} {text}", flush=True)
 
 
+def early(due, longest):
+    """Return whether it is too early to do something again.
+
+    Args:
+        due: When to do it, in seconds since the epoch.
+        longest: The longest wait there can be. If more is left, the clock was set back.
+    """
+    return 0 < due - time.time() <= longest
+
+
 class Watcher:
     """Matches waiting jobs with Colab machines.
 
@@ -34,7 +47,11 @@ class Watcher:
         status: What `colabq status` shows, kept in watcher.json.
         next_try: When Colab may be asked again, in seconds since the epoch.
         backoff: Seconds to wait after Colab refused, or 0.
+        pause: Seconds to wait before checking again whether a pause is over.
         recovering: Job ID to the process that is cleaning up after it.
+        tries: How often each clean-up was started, and when it may be again.
+        measured: The machines whose price has been asked for.
+        measured_at: When it was last asked for, in seconds since the epoch.
     """
 
     def __init__(self):
@@ -42,7 +59,11 @@ class Watcher:
         self.status = config.read_json(config.WATCHER, {})
         self.next_try = 0
         self.backoff = 0
+        self.pause = 60
         self.recovering = {}
+        self.tries = {}
+        self.measured = set()
+        self.measured_at = 0
 
     def report(self, **changes):
         """Update watcher.json.
@@ -60,6 +81,9 @@ class Watcher:
     def tend(self, state):
         """Recover or stop a machine whose job is no longer running.
 
+        The wait doubles after each try, up to MAX_RECOVER_WAIT. Each one starts
+        several processes, so a machine that will not stop would keep this computer busy.
+
         Args:
             state: The job's record.
         """
@@ -72,14 +96,21 @@ class Watcher:
             return
         if now in ("RUNNING", "COMPLETING", "CONFIGURING"):
             return
+        if now == "PENDING" and time.time() - state["granted"] < START_WAIT:
+            return
+        cancelled = backend.cancelled(state["slurm_id"])
+        key = (job_id, state["granted"], cancelled)
+        count, due = self.tries.get(key, (0, 0))
+        if early(due, MAX_RECOVER_WAIT):
+            return
+        wait = min(TICK * 2 ** min(count, 10), MAX_RECOVER_WAIT)
+        self.tries[key] = (count + 1, time.time() + wait)
         if now == "PENDING":
-            if time.time() - state["granted"] < START_WAIT:
-                return
             log(f"job {job_id} did not start; giving its machine back")
             backend.hold(state["slurm_id"])
         log(f"job {job_id} is {now} but its machine is not closed; cleaning up")
         argv = [sys.executable, "-m", "colabq.launcher", "--recover", job_id]
-        if backend.cancelled(state["slurm_id"]):
+        if cancelled:
             argv.append("--cancel")
         try:
             out = open(state.get("stdout") or os.devnull, "a")
@@ -95,6 +126,7 @@ class Watcher:
         """Check whether asking is on hold. Resumes once the reason is gone."""
         why = self.status.get("paused")
         if not why:
+            self.pause = 60
             return False
         if why == "orphan":
             seen = colab.sessions()
@@ -104,12 +136,13 @@ class Watcher:
         elif why == "sign in" and colab.usage():
             self.report(paused=None, message=None)
             return False
-        self.next_try = time.time() + 60
+        self.next_try = time.time() + self.pause
+        self.pause = min(self.pause * 2, MAX_PAUSE)
         return True
 
     def balance(self):
         """Return the balance, at most ten minutes old, or None if it is not known."""
-        if time.time() - self.status.get("balance_at", 0) > 600:
+        if time.time() - self.status.get("balance_at", 0) > BALANCE_AGE:
             found = colab.usage()
             if not found:
                 return None
@@ -117,15 +150,25 @@ class Watcher:
         return self.status.get("balance")
 
     def learn_rate(self, state):
-        """Record the real price of a running machine, once.
+        """Record the real price of a running machine, and the balance.
+
+        Colab is asked once the machine has run for two minutes, then every
+        BALANCE_AGE seconds. Each time starts the Colab CLI.
 
         Args:
             state: The job's record.
         """
-        if state.get("rate") or time.time() - state["granted"] < 120:
+        now, key = time.time(), (state["job"], state["granted"])
+        fresh = key in self.measured and early(self.measured_at + BALANCE_AGE, BALANCE_AGE)
+        if fresh or now - state["granted"] < 120:
             return
+        self.measured.add(key)
+        self.measured_at = now
         found = colab.usage()
-        if not found or found["machines"] != 1 or not found["rate"]:
+        if not found:
+            return
+        self.report(balance=found["balance"], balance_at=now)
+        if found["machines"] != 1 or not found["rate"]:
             return
         rates = config.read_json(config.RATES, {})
         rates[cost.rate_key(state["gpu"], state["high_mem"])] = found["rate"]
@@ -133,7 +176,6 @@ class Watcher:
         config.write_json(
             config.STATE / "measured" / f"{state['job']}.json", found
         )
-        self.report(balance=found["balance"], balance_at=time.time())
 
     def round(self, jobs, room):
         """Try each wanted GPU once, for the oldest job that wants it.
@@ -151,7 +193,7 @@ class Watcher:
             self.report(message="Your Colab balance is 0; jobs wait until you add compute units")
             return
         kept = cost.reserved(self.machines())
-        before = colab.sessions()
+        before, asked = None, False
         tried, limited = {}, False
         for job in jobs:
             if room <= 0 or limited:
@@ -164,6 +206,8 @@ class Watcher:
             for gpu in list(job["gpus"]):
                 kind = (gpu, job["high_mem"])
                 if kind not in tried:
+                    if not asked:
+                        before, asked = colab.sessions(), True
                     result, out = colab.new(self.session(job), gpu, job["high_mem"])
                     log(f"job {job['id']}: {gpu}: {result}")
                     if result == Answer.GRANTED:
@@ -285,7 +329,7 @@ class Watcher:
             self.tend(state)
             if state["stage"] == "running":
                 self.learn_rate(state)
-        if time.time() < self.next_try or len(machines) >= most:
+        if early(self.next_try, 1.3 * max(MAX_BACKOFF, INTERVAL)) or len(machines) >= most:
             return
         if self.paused():
             return
@@ -309,6 +353,9 @@ def only_one():
     while True:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            f.truncate(0)
+            f.write(str(os.getpid()))
+            f.flush()
             return f
         except BlockingIOError:
             if time.time() > give_up:
@@ -316,14 +363,27 @@ def only_one():
             time.sleep(0.5)
 
 
+def abandoned(lock):
+    """Return whether the state folder was deleted or replaced under this process.
+
+    Args:
+        lock: The lock from `only_one`.
+    """
+    try:
+        now = (config.STATE / "watcher.lock").stat()
+    except FileNotFoundError:
+        return True
+    return not os.path.samestat(now, os.fstat(lock.fileno()))
+
+
 def main():
-    """Run until stopped or, without Slurm, until nothing is left to do."""
+    """Run until stopped, until the state folder is gone or, without Slurm, until idle."""
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     lock = only_one()
     if not lock:
         return
     watcher = Watcher()
-    while True:
+    while not abandoned(lock):
         try:
             watcher.tick()
             watcher.report()

@@ -9,6 +9,7 @@ import contextlib
 import fcntl
 import json
 import os
+import select
 import shlex
 import signal
 import subprocess
@@ -26,7 +27,10 @@ SYNC_EVERY = float(os.environ.get("COLABQ_SYNC_EVERY", "180"))
 CANCEL_WAIT = 480
 WAIT = float(os.environ.get("COLABQ_WAIT", "1"))
 POLL = 1
+GATHER = 0.05
 CHECK_EVERY = 60
+LONGEST_SESSION = 24 * 3600
+SURELY_OVER = 25 * 3600
 HERE = Path(__file__).resolve().parent
 HEADER_LINES = 2
 unfinished = False
@@ -328,7 +332,8 @@ class Job:
                     self.child.kill()
                     break
                 else:
-                    time.sleep(0.2)
+                    select.select([out], [], [], max(0, stop_at - time.time()) + 0.1)
+                    time.sleep(GATHER)
             code = self.child.wait()
             self.child = None
         if code not in (0, MORE):
@@ -433,7 +438,12 @@ class Job:
         return result["code"]
 
     def close(self):
-        """Stop the machine. If that fails, the watcher keeps trying."""
+        """Stop the machine. If that fails, the watcher keeps trying.
+
+        Colab ends every session within a day. If it can't be asked about an older one,
+        for example because the sign-in has expired, the machine is taken to be gone. It
+        is not if Colab still lists it.
+        """
         self.save(stage="stopping", ended=time.time())
         for _ in range(3):
             if colab.stop(self.name):
@@ -441,6 +451,12 @@ class Job:
                 say("Colab machine stopped")
                 return
             time.sleep(3 * WAIT)
+        granted = self.state["granted"]
+        if time.time() - granted > SURELY_OVER and colab.alive(self.name) is None:
+            self.save(stage="done", stopped=granted + LONGEST_SESSION, assumed_gone=True)
+            say("Could not ask Colab about the machine, but its session must have ended by now. "
+                "To make sure, look at colab.research.google.com (Manage sessions)")
+            return
         say("Could not confirm the Colab machine stopped; the watcher will retry")
 
     def requeue(self, what="lost its machine"):
@@ -460,7 +476,7 @@ class Job:
         retry, most = len(s.get("attempts", [])) + 1, s.get("retries", 0)
         result = s.get("result") or {"code": 0, "why": None}
         out_of_time = "started" in s and s["ended"] - s["started"] >= s["minutes"] * 60
-        if retry > most or self.cancelled or s["stage"] != "done":
+        if retry > most or self.cancelled or s["stage"] != "done" or s.get("assumed_gone"):
             return False
         if result["code"] or result["why"] or out_of_time:
             return False

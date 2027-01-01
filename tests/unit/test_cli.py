@@ -1,3 +1,4 @@
+import fcntl
 import io
 import json
 import os
@@ -639,6 +640,23 @@ class StartWatcher(Case):
         local.start_watcher()
         self.assertEqual(popen.call_args.args[0][-1], "colabq.watcher")
         self.assertTrue(popen.call_args.kwargs["start_new_session"])
+
+
+class Watched(CliCase):
+    def test_status_and_cancel_start_a_watcher_only_if_there_is_none(self):
+        self.submit()
+        self.submit()
+        self.watch.reset_mock()
+        self.assertFalse(local.watched())
+        self.run_("status")
+        self.watch.assert_called_once()
+        with open(config.STATE / "watcher.lock", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.assertTrue(local.watched())
+            self.run_("status")
+            self.run_("cancel", "1")
+            self.watch.assert_called_once()
+        self.assertFalse(local.watched())
 
 
 class Tty(io.BytesIO):
