@@ -1,5 +1,6 @@
 import fcntl
 import os
+import shutil
 import sys
 import time
 from unittest import mock
@@ -49,6 +50,33 @@ class Tend(WatcherCase):
         self.popen.assert_called_once()
         self.assertEqual(self.popen.call_args.args[0][-3:], ["--recover", "1", "--cancel"])
 
+    def test_waits_longer_after_each_failed_recovery(self):
+        self.backend.state.return_value = "DEAD"
+        self.popen.return_value.poll.return_value = 1
+        self.patch(watcher, "TICK", 10)
+        now = self.patch(watcher.time, "time", mock.Mock(return_value=1e9))
+        state = self.state(granted=1e9 - 600)
+        for _ in range(360):
+            self.w.tend(state)
+            now.return_value += 10
+        self.assertLess(self.popen.call_count, 20)
+        self.assertGreaterEqual(self.popen.call_count, 3600 / watcher.MAX_RECOVER_WAIT)
+        before = self.popen.call_count
+        self.backend.cancelled.return_value = True
+        self.w.tend(state)
+        self.w.tend({**state, "granted": 1e9})
+        self.assertEqual(self.popen.call_count, before + 2)
+
+    def test_clock_set_back_does_not_stop_recovery(self):
+        self.backend.state.return_value = "DEAD"
+        self.popen.return_value.poll.return_value = 1
+        now = self.patch(watcher.time, "time", mock.Mock(return_value=1e9))
+        state = self.state(granted=1e9 - 600)
+        self.w.tend(state)
+        now.return_value -= 86400
+        self.w.tend(state)
+        self.assertEqual(self.popen.call_count, 2)
+
     def test_job_that_never_started(self):
         self.backend.state.return_value = "PENDING"
         self.w.tend(self.state(stdout="/no/such/folder/out"))
@@ -63,13 +91,24 @@ class Money(WatcherCase):
     def test_rate_is_learned_only_when_it_is_certain(self):
         one = {"balance": 9.0, "rate": 1.3, "machines": 1}
         for found, state in ((None, {}), ({**one, "machines": 2}, {}), ({**one, "rate": 0}, {}),
-                             (one, {"granted": time.time()}), (one, {"rate": 1})):
+                             (one, {"granted": time.time()})):
             self.usage(found)
             self.w.learn_rate(self.state(**state))
             self.assertFalse(config.RATES.exists())
         self.usage(one)
         self.w.learn_rate(self.state(high_mem=True))
         self.assertEqual(config.read_json(config.RATES), {"T4-highmem": 1.3})
+
+    def test_running_job_seldom_starts_the_cli(self):
+        usage = self.usage({"balance": 9.0, "rate": 1.3, "machines": 1})
+        now = self.patch(watcher.time, "time", mock.Mock(return_value=1e9))
+        state = self.state(granted=1e9)
+        for _ in range(360):
+            self.w.learn_rate(state)
+            now.return_value += 10
+        self.assertEqual(usage.call_count, 6)
+        self.assertEqual(self.w.status["balance"], 9.0)
+        self.assertLessEqual(now() - self.w.status["balance_at"], watcher.BALANCE_AGE)
 
     def test_balance_is_reused_for_ten_minutes(self):
         usage = self.usage({"balance": 5.0})
@@ -131,6 +170,40 @@ class Reserve(WatcherCase):
                          ("3", "needs 0.9 compute units, balance 4.0, 3.3 kept for running jobs"))
 
 
+    def test_colab_is_not_asked_if_no_job_can_be_paid_for(self):
+        sessions = self.patch(colab, "sessions")
+        new = self.patch(colab, "new")
+        self.w.status = {"balance": 0.1, "balance_at": time.time()}
+        self.w.round([{"id": "2", "gpus": ["T4"], "minutes": 60, "high_mem": False}], 1)
+        sessions.assert_not_called()
+        new.assert_not_called()
+
+    def test_machines_are_listed_once_before_the_first_request(self):
+        calls = []
+        self.patch(colab, "sessions", lambda: calls.append("sessions") or {})
+        self.patch(colab, "new", lambda *a: (calls.append("new"), (colab.Answer.FULL, ""))[1])
+        self.w.status = {"balance": 50, "balance_at": time.time()}
+        self.w.round([{"id": "2", "gpus": ["T4", "L4"], "minutes": 60, "high_mem": False}], 1)
+        self.assertEqual(calls, ["sessions", "new", "new"])
+
+
+class Machines(WatcherCase):
+    def test_only_replaced_records_are_read_again(self):
+        for i in "123":
+            config.write_json(config.JOBS / i / "job.json",
+                              self.state(job=i, stage="done" if i == "1" else "running"))
+        (config.JOBS / "empty").mkdir()
+        self.assertEqual([m["job"] for m in self.w.machines()], ["2", "3"])
+        read = self.patch(config, "read_json", mock.Mock(side_effect=config.read_json))
+        self.assertEqual([m["job"] for m in self.w.machines()], ["2", "3"])
+        read.assert_not_called()
+        config.write_json(config.JOBS / "2/job.json", self.state(job="2", stage="done"))
+        self.assertEqual([m["job"] for m in self.w.machines()], ["3"])
+        read.assert_called_once()
+        shutil.rmtree(config.JOBS)
+        self.assertEqual(self.w.machines(), [])
+
+
 class Orphan(WatcherCase):
     def test_no_answer_is_not_a_machine(self):
         self.patch(colab, "sessions", lambda: None)
@@ -158,6 +231,22 @@ class Tick(WatcherCase):
         self.w.tick()
         self.backend.held_jobs.assert_not_called()
 
+    def test_pause_is_checked_less_and_less_often(self):
+        now = self.patch(watcher.time, "time", mock.Mock(return_value=1e9))
+        usage = self.patch(colab, "usage", mock.Mock(return_value=None))
+        self.w.status["paused"] = "sign in"
+        for _ in range(360):
+            self.w.tick()
+            now.return_value += 10
+        self.assertLess(usage.call_count, 16)
+        usage.return_value = {"balance": 1.0}
+        now.return_value += watcher.MAX_PAUSE
+        self.w.tick()
+        self.assertIsNone(self.w.status["paused"])
+        self.w.status["paused"] = None
+        self.w.paused()
+        self.assertEqual(self.w.pause, 60)
+
     def test_one_machine_at_a_time(self):
         config.write_json(config.JOBS / "1/job.json", self.state())
         config.write_json(config.JOBS / "2/job.json", self.state(stage="done"))
@@ -182,6 +271,22 @@ class Main(WatcherCase):
             fcntl.flock(f, fcntl.LOCK_EX)
             watcher.main()
         self.tick.assert_not_called()
+
+    def test_leaves_when_its_folder_is_deleted(self):
+        self.backend.busy.return_value = True
+        self.tick.side_effect = lambda: shutil.rmtree(config.STATE)
+        watcher.main()
+        self.tick.assert_called_once()
+
+    def test_leaves_when_its_folder_is_replaced(self):
+        def replace():
+            (config.STATE / "watcher.lock").rename(config.STATE / "old.lock")
+            (config.STATE / "watcher.lock").touch()
+
+        self.backend.busy.return_value = True
+        self.tick.side_effect = replace
+        watcher.main()
+        self.tick.assert_called_once()
 
     def test_survives_errors_and_ends_when_idle(self):
         self.tick.side_effect = [OSError("disk"), None, None]

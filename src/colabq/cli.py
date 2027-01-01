@@ -219,7 +219,7 @@ def jobs_now(wake=True):
     if not rows:
         print("No jobs waiting or running.")
         return 0, False
-    if wake:
+    if wake and not local.watched():
         local.start_watcher()
     table(rows, ("ID", "NAME", "STATE", "TIME", "LIMIT", "PROGRESS", "NOTE"))
     if all(r[2] == "PENDING" for r in rows) and (soon := next_try(seen)):
@@ -238,7 +238,7 @@ def cancel(a):
         hit = local.cancel(i)
         missed += not hit
         print(f"Cancelled {', '.join(hit)}" if hit else f"No waiting or running job {i}")
-    if local.busy():
+    if local.busy() and not local.watched():
         local.start_watcher()
     return 1 if missed else 0
 
